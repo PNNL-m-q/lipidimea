@@ -17,8 +17,12 @@ import json
 import contextlib
 
 import polars as pl
-from scipy.cluster.hierarchy import linkage, fcluster
+import scipy.sparse as sp
+from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.spatial import KDTree
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import pdist
+
 import numpy as np
 from numpy import typing as npt
 
@@ -264,11 +268,76 @@ def _precursor_group_average_properties(
     )
 
 
+
+def _cluster_precursors_sparse_complete(mz_rt_dt_scaled: np.ndarray) -> np.ndarray:
+    """
+    Computes exact complete-linkage clusters (cut at t=1.0, Chebyshev metric)
+    using KDTree to isolate connected components first.
+    """
+    n_points = len(mz_rt_dt_scaled)
+    if n_points == 0:
+        return np.array([], dtype=int)
+    if n_points == 1:
+        return np.array([1], dtype=int)
+
+    # 1. Spatial indexing: query all pairs within Chebyshev distance <= 1.0 (p=inf)
+    tree = KDTree(mz_rt_dt_scaled)
+    # query_pairs with p=np.inf matches Chebyshev / L_infinity distance
+    pairs_data = tree.query_pairs(r=1.0, p=np.inf)
+
+    # If no points are within tolerance of any other, each point is its own cluster
+    if len(pairs_data) == 0:
+        return np.arange(1, n_points + 1, dtype=int)
+
+    # Convert to numpy array (handles both set of tuples and ndarray outputs)
+    if isinstance(pairs_data, set):
+        pairs = np.array(list(pairs_data), dtype=np.int32)
+    else:
+        pairs = np.asarray(pairs_data, dtype=np.int32)
+
+    # 2. Build sparse adjacency graph and identify connected components
+    row, col = pairs[:, 0], pairs[:, 1]
+    adj = sp.coo_matrix(
+        (np.ones(len(pairs), dtype=bool), (row, col)),
+        shape=(n_points, n_points),
+    )
+    _, comp_labels = connected_components(adj, directed=False)
+
+    # 3. Cluster within each isolated component
+    final_labels = np.zeros(n_points, dtype=int)
+    next_label_id = 1
+
+    # Group point indices by connected component efficiently
+    order = np.argsort(comp_labels)
+    sorted_comps = comp_labels[order]
+    comp_splits = np.split(order, np.unique(sorted_comps, return_index=True)[1][1:])
+
+    for indices in comp_splits:
+        comp_size = len(indices)
+        if comp_size == 1:
+            final_labels[indices[0]] = next_label_id
+            next_label_id += 1
+        elif comp_size == 2:
+            # Pairwise distance is already guaranteed <= 1.0
+            final_labels[indices] = next_label_id
+            next_label_id += 1
+        else:
+            # Run complete linkage only on this small sub-graph
+            sub_pts = mz_rt_dt_scaled[indices]
+            dists = pdist(sub_pts, metric="chebyshev")
+            Z = linkage(dists, method="complete")
+            sub_labels = fcluster(Z, t=1.0, criterion="distance")
+            final_labels[indices] = sub_labels + (next_label_id - 1)
+            next_label_id += int(sub_labels.max())
+
+    return final_labels
+
+
 def group_dia_precursors(
-        results_db: ResultsDbPath,
-        mz_tol: float,
-        rt_tol: float,
-        dt_tol: float,
+    results_db: ResultsDbPath,
+    mz_tol: float,
+    rt_tol: float,
+    dt_tol: float,
 ):
     """
     Group DIA precursors into features across all samples (file IDs) based on 
@@ -284,58 +353,65 @@ def group_dia_precursors(
     """
     # ensure results database file exists
     if not os.path.isfile(results_db):
-        raise FileNotFoundError(errno.ENOENT,
-                                os.strerror(errno.ENOENT),
-                                results_db)
+        raise FileNotFoundError(
+            errno.ENOENT, os.strerror(errno.ENOENT), results_db
+        )
+
     # connect to results database
     con = sqlite3.connect(results_db)
     cur = con.cursor()
+
     # clear out any existing groupings
     _clear_existing_feature_groups(cur)
+
     # extract the DIA precursor IDs, m/z, rt, dts and convert to numpy arrays
     all_pre_ids, mz_rt_dt = _fetch_dia_precursor_arrays(cur)
-    # scale m/z, rt, and dt using tolerances to make the multidimensional linkage work
-    mz_rt_dt /= np.array([mz_tol, rt_tol, dt_tol])
-    # compute linkage
-    Z = linkage(pdist(mz_rt_dt, metric="chebyshev"), method="complete")
-    # create the clusters
-    labels = fcluster(Z, t=1.0, criterion="distance")
-    # iterate through labels, fetch all group members, compute average m/z 
-    # rt, dt values, create the grouped feauture (ID is cluster ID), add the mapping
-    # for all of the individual features to the newly created grouped feauture.
-    for label, pre_ids in (
-        pl.DataFrame({"label": labels, "pre_ids": all_pre_ids})
-        .group_by("label")
-        .agg("pre_ids")
-        .iter_rows()
-    ):
-        # fetch the average properties for the group
-        n, avg_mz, avg_rt, avg_dt, avg_ccs = _precursor_group_average_properties(cur, pre_ids)
-        # add an entry to DIAFeatureGroups
-        cur.execute(
-            "INSERT INTO DIAFeatureGroups VALUES (?,?,?,?,?,?);", 
-            (label, avg_mz, avg_rt, avg_dt, avg_ccs, n)
+
+    if len(all_pre_ids) > 0:
+        # scale m/z, rt, and dt using tolerances to make the multidimensional linkage work
+        mz_rt_dt_scaled = mz_rt_dt / np.array([mz_tol, rt_tol, dt_tol], dtype=float)
+
+        # compute clusters using sparse KD-tree partitioning
+        labels = _cluster_precursors_sparse_complete(mz_rt_dt_scaled)
+
+        # batch collectors for DB inserts
+        feature_group_rows = []
+        mapping_rows = []
+
+        # iterate through labels, fetch group properties, prepare rows
+        for label, pre_ids in (
+            pl.DataFrame({"label": labels, "pre_ids": all_pre_ids})
+            .group_by("label")
+            .agg("pre_ids")
+            .iter_rows()
+        ):
+            n, avg_mz, avg_rt, avg_dt, avg_ccs = _precursor_group_average_properties(cur, pre_ids)
+            feature_group_rows.append((label, avg_mz, avg_rt, avg_dt, avg_ccs, n))
+
+            for pre_id in pre_ids:
+                mapping_rows.append((label, pre_id))
+
+        # batch write to SQLite
+        cur.executemany(
+            "INSERT INTO DIAFeatureGroups VALUES (?,?,?,?,?,?);",
+            feature_group_rows,
         )
-        # add mapping from individual precursors to this group
-        # TODO: In the cases where there are somehow multiple DIA features from the same
-        #       data file that have really close m/z, rt, and dt and that are members of
-        #       the same group, only include the feature with the highest dt peak height
-        #       in the mapping.
-        for pre_id in pre_ids:
-            cur.execute(
-                "INSERT INTO DIAPrecursorToGroup VALUES (?,?);", 
-                (label, pre_id)
-            )
+        cur.executemany(
+            "INSERT INTO DIAPrecursorToGroup VALUES (?,?);",
+            mapping_rows,
+        )
+
     # update the analysis log
     update_analysis_log(
-        cur, 
+        cur,
         AnalysisStep.DIA_FEAT_GRP,
         {
             "mz_tol": mz_tol,
             "rt_tol": rt_tol,
-            "dt_tol": dt_tol
-        }
+            "dt_tol": dt_tol,
+        },
     )
+
     # clean up
     con.commit()
     con.close()
