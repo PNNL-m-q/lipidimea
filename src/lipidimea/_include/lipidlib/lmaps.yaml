@@ -678,10 +678,10 @@ LMGP1202:
         - Diacylglycerophosphoglycerophosphomonoradylglycerols [GP1202]
     class_abbrev: MLCL
     formula:
-        C: 0
-        H: 0
-        O: 0
-        P: 0
+        C: c + 8
+        H: 2 * (c + 7 - u)
+        O: 16
+        P: 2
     n_chains: 3
     n_chains_full: 4
 LMGP1207:
