@@ -666,9 +666,9 @@ LMGP1201:
         - Diacylglycerophosphoglycerophosphodiradylglycerols [GP1201]
     class_abbrev: CL
     formula:
-        C: c + 8
+        C: c + 9
         H: 2 * (c + 7 - u)
-        O: 16
+        O: 17
         P: 2
     n_chains: 4
 LMGP1202:
@@ -678,9 +678,9 @@ LMGP1202:
         - Diacylglycerophosphoglycerophosphomonoradylglycerols [GP1202]
     class_abbrev: MLCL
     formula:
-        C: c + 9
+        C: c + 8
         H: 2 * (c + 7 - u)
-        O: 17
+        O: 16
         P: 2
     n_chains: 3
     n_chains_full: 4
